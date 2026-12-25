@@ -149,6 +149,41 @@ def _normalize_event(event):
     return event / (scale + 1e-6)
 
 
+class SynchronizedFlips(Dataset):
+    """Use one draw per axis for all modalities without changing crop randomness."""
+    def __init__(self, dataset, options, seed):
+        self.dataset = dataset
+        self.seed = seed
+        self.epoch = 0
+        self.axes = [axis for name, axis in (("horizontal_flip", -1), ("vertical_flip", -2))
+                     if options.get(name, False)]
+
+    def set_epoch(self, epoch):
+        self.epoch = epoch
+        self.dataset.set_epoch(epoch)
+
+    def __len__(self):
+        return len(self.dataset)
+
+    def __getitem__(self, index):
+        sample = self.dataset[index]
+        rng = random.Random(f"flip/{self.seed}/{self.epoch}/{index}")
+        dims = [axis for axis in self.axes if rng.random() < 0.5]
+        if dims:
+            for key in ("blur", "gt", "event"):
+                sample[key] = torch.flip(sample[key], dims)
+        return sample
+
+
+def training_dataset(config, seed):
+    opt = dict(config["datasets"]["train"], seed=seed, split="train")
+    dataset = build_dataset(opt)
+    aug = config.get("augmentation", {})
+    if set(aug) - {"horizontal_flip", "vertical_flip"} or any(type(v) is not bool for v in aug.values()):
+        raise ValueError("augmentation expects boolean horizontal_flip and vertical_flip")
+    return SynchronizedFlips(dataset, aug, seed) if any(aug.values()) else dataset
+
+
 class H5EventDeblurDataset(Dataset):
     def __init__(self, opt_dataset):
         super().__init__()
@@ -203,7 +238,7 @@ class H5EventDeblurDataset(Dataset):
 
     def __getstate__(self):
         state = self.__dict__.copy()
-        state["h5_cache"] = {}
+        state["h5_cache"] = OrderedDict()
         return state
 
     def __del__(self):

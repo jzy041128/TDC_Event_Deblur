@@ -1,22 +1,20 @@
 import argparse
 import datetime
 import os
-import re
 import sys
 import time
 
-import numpy as np
 import torch
 import torch.distributed as dist
 import torch.optim as optim
 import yaml
-from skimage.metrics import peak_signal_noise_ratio as calculate_psnr
-from skimage.metrics import structural_similarity as calculate_ssim
 from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data import DataLoader, Sampler
 from torch.utils.data.distributed import DistributedSampler
 
-from data.dataset import build_dataset
+from data.dataset import build_dataset, training_dataset
+from utils.training_state import build_schedule, resume_schedule, resume_best, save_epoch, save_config
+from utils.validation import validation_options, validate, log_validation
 from models.losses import build_loss
 from models.tdc_deblur_net import build_deblur_model
 from utils.reproducibility import capture_rng_state, restore_rng_state, seed_worker, set_global_seed
@@ -91,31 +89,11 @@ def unwrap_model(model):
     return model.module if isinstance(model, DDP) else model
 
 
-def tensor2float_img(tensor):
-    img = tensor.detach().cpu().squeeze().numpy()
-    if img.ndim == 4:
-        img = img[0]
-    img = np.transpose(img, (1, 2, 0))
-    return np.clip(img, 0.0, 1.0)
-
-
 def format_duration(seconds):
     seconds = int(seconds)
     hours, rem = divmod(seconds, 3600)
     minutes, seconds = divmod(rem, 60)
     return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
-
-
-def parse_best_psnr_from_log(log_path):
-    best = 0.0
-    if not os.path.exists(log_path):
-        return best
-    with open(log_path, "r", encoding="utf-8", errors="ignore") as f:
-        for line in f:
-            match = re.search(r"Pred PSNR:\s*([0-9.]+)\s*dB", line)
-            if match:
-                best = max(best, float(match.group(1)))
-    return best
 
 
 def configured_path(path):
@@ -133,16 +111,14 @@ def make_experiment_dir(config, resume_path):
         exp_name = f"{config['name']}_{obj[0]}"
         exp_dir = os.path.join(config["path"]["experiments_root"], exp_name)
     if rank0():
-        os.makedirs(exp_dir, exist_ok=True)
+        os.makedirs(exp_dir, exist_ok=bool(resume_mode))
     dist.barrier()
     return exp_dir, resume_mode
 
 
 def build_loaders(config, rank, world_size, seed, deterministic):
-    train_opt = dict(config["datasets"]["train"])
-    train_opt["split"] = "train"
-    train_opt["seed"] = seed
-    train_dataset = build_dataset(train_opt)
+    train_opt = config["datasets"]["train"]
+    train_dataset = training_dataset(config, seed)
     train_sampler = DistributedSampler(
         train_dataset,
         num_replicas=world_size,
@@ -156,7 +132,7 @@ def build_loaders(config, rank, world_size, seed, deterministic):
         "batch_size": train_opt["batch_size"],
         "sampler": train_sampler,
         "num_workers": train_num_workers,
-        "persistent_workers": train_num_workers > 0 and not deterministic,
+        "persistent_workers": False,
         "pin_memory": True,
         "worker_init_fn": seed_worker,
         "generator": torch.Generator().manual_seed(seed + rank),
@@ -165,9 +141,7 @@ def build_loaders(config, rank, world_size, seed, deterministic):
         train_loader_kwargs["prefetch_factor"] = train_opt.get("prefetch_factor", 2)
     train_loader = DataLoader(train_dataset, **train_loader_kwargs)
 
-    val_opt = dict(config["datasets"]["val"])
-    val_opt["split"] = "val"
-    val_opt["random_crop"] = False
+    val_opt, _ = validation_options(config)
     val_dataset = build_dataset(val_opt)
     val_loader = DataLoader(
         val_dataset,
@@ -189,38 +163,6 @@ def build_model(config, device):
     )
 
 
-def validate(model, val_loader, device):
-    eval_model = unwrap_model(model)
-    eval_model.eval()
-    total_blur_psnr, total_pred_psnr, total_ssim = 0.0, 0.0, 0.0
-    with torch.no_grad():
-        for val_batch in val_loader:
-            val_blur = val_batch["blur"].to(device, non_blocking=True)
-            val_event = val_batch["event"].to(device, non_blocking=True)
-            val_gt = val_batch["gt"].to(device, non_blocking=True)
-            val_pred = eval_model(val_blur, val_event)
-
-            pred_np = tensor2float_img(val_pred)
-            blur_np = tensor2float_img(val_blur)
-            gt_np = tensor2float_img(val_gt)
-
-            total_blur_psnr += calculate_psnr(gt_np, blur_np, data_range=1.0)
-            total_pred_psnr += calculate_psnr(gt_np, pred_np, data_range=1.0)
-            total_ssim += calculate_ssim(gt_np, pred_np, channel_axis=2, data_range=1.0)
-
-    totals = torch.tensor(
-        [total_blur_psnr, total_pred_psnr, total_ssim, len(val_loader)],
-        dtype=torch.float64,
-        device=device,
-    )
-    dist.all_reduce(totals, op=dist.ReduceOp.SUM)
-    count = max(totals[3].item(), 1.0)
-    avg_blur_psnr = totals[0].item() / count
-    avg_psnr = totals[1].item() / count
-    avg_ssim = totals[2].item() / count
-    return avg_blur_psnr, avg_psnr, avg_ssim
-
-
 def main():
     args = parse_args()
     with open(args.config, "r", encoding="utf-8") as f:
@@ -238,11 +180,18 @@ def main():
 
     resume_path = config["path"].get("resume_state")
     pretrain_path = config["path"].get("pretrain_model")
+    _, protocol = validation_options(config)
+    if configured_path(resume_path) and not os.path.isfile(resume_path):
+        raise FileNotFoundError(resume_path)
+    if configured_path(pretrain_path) and not os.path.isfile(pretrain_path):
+        raise FileNotFoundError(pretrain_path)
     backbone_only = validate_pretrain_options(config["path"])
     if configured_path(resume_path) and configured_path(pretrain_path):
         raise ValueError("Set only one of path.resume_state and path.pretrain_model.")
     exp_dir, resume_mode = make_experiment_dir(config, resume_path)
     if rank0():
+        if not resume_mode:
+            save_config(config, exp_dir)
         sys.stdout = Logger(os.path.join(exp_dir, "train_log.txt"))
         sys.stderr = sys.stdout
     else:
@@ -285,12 +234,12 @@ def main():
     )
     optimizer = optim.AdamW(unwrap_model(model).parameters(), lr=config["train"]["learning_rate"])
 
-    start_epoch = 0
-    best_psnr = 0.0
+    scheduler, steps = build_schedule(optimizer, train_cfg, len(train_loader))
+    print(f"Validation: {protocol} | steps_per_epoch={steps} | scheduler={train_cfg.get('scheduler', 'fixed')}")
+    start_epoch = global_step = 0
+    best_psnr, best_epoch = float("-inf"), None
     if configured_path(pretrain_path):
-        if not os.path.exists(pretrain_path):
-            raise FileNotFoundError(f"Pretrained model not found: {pretrain_path}")
-        checkpoint = torch.load(pretrain_path, map_location=device, weights_only=False)
+        checkpoint = torch.load(pretrain_path, map_location="cpu", weights_only=False)
         if "model_state_dict" not in checkpoint:
             raise KeyError(f"Checkpoint has no model_state_dict: {pretrain_path}")
         transfer_message = load_pretrained_weights(unwrap_model(model), checkpoint, backbone_only)
@@ -299,33 +248,28 @@ def main():
             print(f"Loaded pretrained model weights: {pretrain_path}")
             print("Optimizer is new; training starts from epoch 0 in a new experiment directory.")
     elif configured_path(resume_path):
-        if os.path.exists(resume_path):
-            checkpoint = torch.load(resume_path, map_location=device, weights_only=False)
-            unwrap_model(model).validate_event3d_checkpoint(checkpoint)
-            unwrap_model(model).load_state_dict(checkpoint["model_state_dict"], strict=True)
-            try:
-                optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
-            except ValueError:
-                if unwrap_model(model).fusion_options is not None:
-                    raise ValueError("Temporal fusion resume requires a matching optimizer state; use pretraining for initialization transfer")
-                print("Optimizer state mismatch; optimizer is reinitialized.")
-            start_epoch = checkpoint["epoch"]
-            best_psnr = max(checkpoint.get("best_psnr", 0.0), parse_best_psnr_from_log(os.path.join(exp_dir, "train_log.txt")))
-            rng_states = checkpoint.get("rng_states")
-            if rng_states and rank < len(rng_states):
-                restore_rng_state(rng_states[rank])
-            print(f"Resume from epoch {start_epoch}, best_psnr={best_psnr:.2f}")
-        else:
-            if unwrap_model(model).fusion_options is not None:
-                raise FileNotFoundError(f"Temporal fusion resume checkpoint not found: {resume_path}")
-            print(f"Resume path not found: {resume_path}. Start from scratch.")
+        checkpoint = torch.load(resume_path, map_location="cpu", weights_only=False)
+        target = unwrap_model(model)
+        target.validate_event3d_checkpoint(checkpoint)
+        target.load_state_dict(checkpoint["model_state_dict"], strict=True)
+        optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
+        start_epoch = checkpoint["epoch"]
+        global_step = resume_schedule(scheduler, checkpoint, steps)
+        best_psnr, best_epoch = resume_best(checkpoint, exp_dir, protocol)
+        rng_states = checkpoint.get("rng_states")
+        if rng_states and rank < len(rng_states):
+            restore_rng_state(rng_states[rank])
+        print(f"Resume from epoch {start_epoch}, best_psnr={best_psnr:.4f}, best_epoch={best_epoch}")
 
+    if configured_path(pretrain_path) or configured_path(resume_path):
+        del checkpoint
     num_epochs = config["train"]["num_epochs"]
     val_interval = int(train_cfg.get("val_interval", 1))
     if val_interval < 1:
         raise ValueError("train.val_interval must be at least 1.")
     train_start_time = time.time()
     for epoch in range(start_epoch, num_epochs):
+        first_lr = optimizer.param_groups[0]["lr"]
         train_sampler.set_epoch(epoch)
         if hasattr(train_loader.dataset, "set_epoch"):
             train_loader.dataset.set_epoch(epoch)
@@ -334,7 +278,6 @@ def main():
         epoch_loss = torch.zeros((), device=device)
         steps_this_epoch = 0
 
-        max_train_steps = config["train"].get("max_train_steps")
         for step, batch_data in enumerate(train_loader):
             blur = batch_data["blur"].to(device, non_blocking=True)
             event = batch_data["event"].to(device, non_blocking=True)
@@ -352,13 +295,17 @@ def main():
                 pred = output
                 loss = criterion(pred, gt)
             loss.backward()
+            last_lr = optimizer.param_groups[0]["lr"]
             optimizer.step()
+            global_step += 1
+            if scheduler is not None:
+                scheduler.step()
 
             epoch_loss += loss.detach()
             steps_this_epoch += 1
             if rank0() and (step + 1) % 10 == 0:
                 print(f"Epoch [{epoch+1}/{num_epochs}], Step [{step+1}/{len(train_loader)}], Loss: {loss.detach().item():.4f}")
-            if max_train_steps is not None and step + 1 >= max_train_steps:
+            if step + 1 >= steps:
                 break
 
         dist.all_reduce(epoch_loss, op=dist.ReduceOp.SUM)
@@ -371,15 +318,14 @@ def main():
         avg_psnr = None
         if should_validate:
             if rank0():
-                print(f"\nEpoch {epoch+1} train done, avg loss: {avg_train_loss:.4f}. Validating...")
-            avg_blur_psnr, avg_psnr, avg_ssim = validate(model, val_loader, device)
+                print(f"\nEpoch {epoch+1} train done, avg loss: {avg_train_loss:.6f}. Validating...")
+            blur_score, avg_psnr, ssim = validate(unwrap_model(model), val_loader, device, protocol)
             if rank0():
-                psnr_gain = avg_psnr - avg_blur_psnr
-                print(f"Val -> Blur PSNR: {avg_blur_psnr:.2f} dB | Pred PSNR: {avg_psnr:.2f} dB | Gain: {psnr_gain:+.2f} dB | SSIM: {avg_ssim:.4f}\n")
+                log_validation(protocol, blur_score, avg_psnr, ssim)
         else:
             if rank0():
                 reason = "disabled" if skip_validation else f"next interval: every {val_interval} epochs"
-                print(f"\nEpoch {epoch+1} train done, avg loss: {avg_train_loss:.4f}. Validation skipped ({reason}).")
+                print(f"\nEpoch {epoch+1} train done, avg loss: {avg_train_loss:.6f}. Validation skipped ({reason}).")
 
         rng_states = [None] * world_size
         dist.all_gather_object(rng_states, capture_rng_state())
@@ -394,11 +340,7 @@ def main():
                 f"Elapsed: {format_duration(elapsed_total)} | ETA: {format_duration(eta_seconds)}\n"
             )
 
-            is_best = avg_psnr is not None and avg_psnr > best_psnr
-            if is_best:
-                best_psnr = avg_psnr
-                print(f"New best model, PSNR: {best_psnr:.2f}")
-
+            print(f"Epoch {epoch+1} LR first={first_lr:.9g} last={last_lr:.9g} next={optimizer.param_groups[0]['lr']:.9g}")
             save_dict = {
                 "epoch": epoch + 1,
                 "model_state_dict": unwrap_model(model).state_dict(),
@@ -409,9 +351,9 @@ def main():
                 "seed": seed,
                 **checkpoint_metadata(unwrap_model(model), config.get("model", {})),
             }
-            torch.save(save_dict, os.path.join(exp_dir, "latest.pth"))
-            if is_best:
-                torch.save(save_dict, os.path.join(exp_dir, "best.pth"))
+            best_psnr, best_epoch = save_epoch(
+                save_dict, exp_dir, scheduler, global_step, steps, protocol, best_epoch, avg_psnr
+            )
         dist.barrier()
 
 

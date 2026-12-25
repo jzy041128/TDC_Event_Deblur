@@ -3,15 +3,16 @@ import math
 import os
 import time
 
-import numpy as np
 import torch
 import torch.distributed as dist
 import yaml
-from skimage.metrics import peak_signal_noise_ratio as calculate_psnr
-from skimage.metrics import structural_similarity as calculate_ssim
 from torch.utils.data import DataLoader, Sampler, Subset
 
 from data.dataset import build_dataset
+from utils.validation import (
+    feather_weight, reduce_totals, score_frame, tensor_to_float_image, tile_starts,
+    tiled_forward, validation_options,
+)
 from models.tdc_deblur_net import EventThenRGBFourCrossAttention2D, build_deblur_model
 from utils.reproducibility import set_global_seed
 from utils.model_checkpoint import fusion_description
@@ -62,7 +63,7 @@ def parse_args():
     parser.add_argument(
         "--tile-overlap",
         type=int,
-        default=32,
+        default=None,
         help="Overlap in pixels between adjacent inference tiles (default: 32).",
     )
     parser.add_argument(
@@ -111,99 +112,11 @@ def setup_runtime():
     return device, 0, 1
 
 
-def tensor_to_float_image(tensor):
-    array = tensor.detach().cpu().squeeze(0).numpy()
-    return np.clip(np.transpose(array, (1, 2, 0)), 0.0, 1.0)
-
-
-def reduce_totals(values, device):
-    totals = torch.tensor(values, dtype=torch.float64, device=device)
-    if dist.is_initialized():
-        dist.all_reduce(totals, op=dist.ReduceOp.SUM)
-    return totals
-
-
 def format_duration(seconds):
     seconds = max(0, int(seconds))
     hours, remainder = divmod(seconds, 3600)
     minutes, seconds = divmod(remainder, 60)
     return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
-
-
-def tile_starts(length, tile_size, overlap):
-    if length <= tile_size:
-        return [0]
-
-    stride = tile_size - overlap
-    distance = length - tile_size
-    num_steps = (distance + stride - 1) // stride
-    return [round(step * distance / num_steps) for step in range(num_steps + 1)]
-
-
-def feather_weight(height, width, overlap, device, dtype):
-    def axis_weight(length):
-        weight = torch.ones(length, device=device, dtype=dtype)
-        feather = min(overlap, length // 2)
-        if feather > 0:
-            ramp = torch.linspace(
-                1.0 / (feather + 1), 1.0, feather, device=device, dtype=dtype
-            )
-            weight[:feather] = ramp
-            weight[-feather:] = ramp.flip(0)
-        return weight
-
-    return axis_weight(height)[:, None] * axis_weight(width)[None, :]
-
-
-def tiled_forward(model, blur, event, tile_size, overlap):
-    if blur.ndim != 4 or event.ndim != 4:
-        raise ValueError("Tiled inference expects BCHW blur and event tensors.")
-    if blur.shape[0] != 1 or event.shape[0] != 1:
-        raise ValueError("Tiled inference currently requires batch_size=1.")
-    if blur.shape[-2:] != event.shape[-2:]:
-        raise ValueError("Blur and event tensors must have the same spatial size.")
-    if tile_size < 1:
-        raise ValueError("--tile-size must be at least 1.")
-    if overlap < 0 or overlap >= tile_size:
-        raise ValueError("--tile-overlap must satisfy 0 <= overlap < tile_size.")
-
-    height, width = blur.shape[-2:]
-    tile_height = min(tile_size, height)
-    tile_width = min(tile_size, width)
-    if tile_height == height and tile_width == width:
-        return model(blur, event)
-
-    y_starts = tile_starts(height, tile_height, min(overlap, tile_height - 1))
-    x_starts = tile_starts(width, tile_width, min(overlap, tile_width - 1))
-    output_sum = None
-    weight_sum = blur.new_zeros((1, 1, height, width))
-    weight = None
-
-    for y in y_starts:
-        for x in x_starts:
-            blur_tile = blur[:, :, y : y + tile_height, x : x + tile_width]
-            event_tile = event[:, :, y : y + tile_height, x : x + tile_width]
-            pred_tile = model(blur_tile, event_tile)
-            if pred_tile.shape[-2:] != (tile_height, tile_width):
-                raise ValueError(
-                    "Model output size must match the input tile size, got "
-                    f"{tuple(pred_tile.shape[-2:])} for {(tile_height, tile_width)}."
-                )
-            if output_sum is None:
-                output_sum = pred_tile.new_zeros(
-                    (pred_tile.shape[0], pred_tile.shape[1], height, width)
-                )
-
-            if weight is None:
-                weight = feather_weight(
-                    tile_height, tile_width, overlap, pred_tile.device, pred_tile.dtype
-                )[None, None]
-            output_sum[:, :, y : y + tile_height, x : x + tile_width] += (
-                pred_tile * weight
-            )
-            weight_sum[:, :, y : y + tile_height, x : x + tile_width] += weight
-
-    return output_sum / weight_sum.clamp_min(torch.finfo(output_sum.dtype).eps)
 
 
 def main():
@@ -217,7 +130,7 @@ def main():
     if args.tile_size is not None:
         if args.tile_size < 1:
             raise ValueError("--tile-size must be at least 1.")
-        if args.tile_overlap < 0 or args.tile_overlap >= args.tile_size:
+        if args.tile_overlap is not None and not 0 <= args.tile_overlap < args.tile_size:
             raise ValueError("--tile-overlap must satisfy 0 <= overlap < tile size.")
     with open(args.config, "r", encoding="utf-8") as handle:
         config = yaml.safe_load(handle)
@@ -231,12 +144,19 @@ def main():
     device, rank, world_size = setup_runtime()
     set_global_seed(seed + rank, deterministic)
 
-    val_opt = dict(config["datasets"]["val"])
+    val_opt, protocol = validation_options(config)
+    if args.tile_size is None:
+        args.tile_size = protocol["tile_size"]
+    if args.tile_overlap is None:
+        args.tile_overlap = protocol["tile_overlap"]
+    args.full_resolution = args.full_resolution or protocol["mode"] == "full"
     val_opt["split"] = "evaluation"
     val_opt["random_crop"] = False
     if args.full_resolution:
         val_opt["patch_size"] = None
 
+    if args.tile_size is not None and not 0 <= args.tile_overlap < args.tile_size:
+        raise ValueError("Invalid tile overlap")
     dataset = build_dataset(val_opt)
     if args.max_samples is not None:
         if args.max_samples < 1:
@@ -320,22 +240,12 @@ def main():
 
     with torch.inference_mode():
         for batch in loader:
-            blur = batch["blur"].to(device, non_blocking=True)
-            event = batch["event"].to(device, non_blocking=True)
-            gt = batch["gt"].to(device, non_blocking=True)
-            if args.tile_size is None:
-                pred = model(blur, event)
-            else:
-                pred = tiled_forward(
-                    model, blur, event, args.tile_size, args.tile_overlap
-                )
-
-            blur_np = tensor_to_float_image(blur)
-            pred_np = tensor_to_float_image(pred)
-            gt_np = tensor_to_float_image(gt)
-            blur_psnr_sum += calculate_psnr(gt_np, blur_np, data_range=1.0)
-            pred_psnr_sum += calculate_psnr(gt_np, pred_np, data_range=1.0)
-            ssim_sum += calculate_ssim(gt_np, pred_np, channel_axis=2, data_range=1.0)
+            blur_score, pred_score, ssim = score_frame(
+                model, batch, device, args.tile_size, args.tile_overlap
+            )
+            blur_psnr_sum += blur_score
+            pred_psnr_sum += pred_score
+            ssim_sum += ssim
             sample_count += 1
             should_log = args.log_interval > 0 and (
                 sample_count % args.log_interval == 0
@@ -373,7 +283,9 @@ def main():
         dist.all_reduce(peak, op=dist.ReduceOp.MAX)
 
     if rank == 0:
-        count = max(totals[3].item(), 1.0)
+        count = totals[3].item()
+        if count != len(dataset):
+            raise RuntimeError(f"Expected {len(dataset)} evaluation samples, got {count}")
         avg_blur_psnr = totals[0].item() / count
         avg_pred_psnr = totals[1].item() / count
         avg_ssim = totals[2].item() / count
